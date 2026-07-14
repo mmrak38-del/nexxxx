@@ -72,7 +72,7 @@ class LeadDB(Base):
     id             = Column(Integer, primary_key=True, index=True)
     name           = Column(String, nullable=False)
     phone          = Column(String, unique=True, index=True, nullable=False)
-    status         = Column(String, default="Новый клиент")
+    status         = Column(String, default="Новая заявка")
     loss_reason_id = Column(Integer, ForeignKey("loss_reasons.reason_id"), nullable=True)
     telegram       = Column(String, nullable=True)
     viber          = Column(String, nullable=True)
@@ -228,10 +228,15 @@ class MailQueueDB(Base):
 
 Base.metadata.create_all(bind=engine)
 
+NEW_STAGES = (
+    "Новая заявка|Просчет|Выставил счет|Заключение договора|Предоплата|"
+    "Распил|На складе|Согласование доставки|Полная оплата|Напомнить о себе"
+)
+
 DEFAULT_PIPELINES = [
     dict(pipeline_id=1, name="Отдел продаж", client_type="физ",
          description="Единая воронка продаж пиломатериалов",
-         stages="Новый лид|Контакт установлен|Недозвон|Квалифицирован|КП отправлено|Согласование", sort=1),
+         stages=NEW_STAGES, sort=1),
 ]
 
 # Соответствие старых стадий (из прежних 8 воронок) новым 6 стадиям единой воронки —
@@ -272,6 +277,29 @@ LEGACY_STAGE_MAP = {
     "Успешно реализовано": "Согласование",
     "Закрыто и не реализовано": "Недозвон",
     "Новая заявка": "Новый лид",  # добавлялась отдельной миграцией в воронку 2
+}
+
+# Соответствие статусов единой воронки (6 старых стадий + прочие legacy-названия,
+# встречавшиеся в базе) новым 10 статусам — используется миграцией stage_rename_v2
+# ниже, чтобы у уже существующих лидов не потерялся текущий этап при переходе
+# на новые названия статусов.
+STAGE_RENAME_V2_MAP = {
+    "Новый лид":              "Новая заявка",
+    "Контакт установлен":     "Просчет",
+    "Недозвон":                "Напомнить о себе",
+    "Квалифицирован":          "Просчет",
+    "КП отправлено":           "Выставил счет",
+    "Согласование":            "Заключение договора",
+    "Отказ":                   "Напомнить о себе",
+    # старые статусы из ещё более ранней версии CRM (на случай, если где-то остались)
+    "Новый клиент":            "Новая заявка",
+    "В работе":                "Просчет",
+    "Выставить счет":          "Выставил счет",
+    "Просчитать заказ":        "Просчет",
+    "Созвониться":             "Напомнить о себе",
+    "Ответить Email":          "Напомнить о себе",
+    "Ответить в мессенджере":  "Напомнить о себе",
+    "Выслать прайс":           "Просчет",
 }
 
 def run_migrations():
@@ -475,6 +503,51 @@ def run_migrations():
                 )
             except Exception as e:
                 print(f"[migrate] settings flag merged_pipelines_v1: {e}")
+
+        # ── Переименование статусов воронки на новый список из 10 стадий ──
+        # Выполняется один раз: помечаем флагом в settings, чтобы не повторять
+        # при каждом рестарте и не затирать статусы, вручную выставленные позже.
+        try:
+            done_v2 = conn.execute(
+                text("SELECT value FROM settings WHERE key='stage_rename_v2'")
+            ).fetchone()
+        except Exception:
+            done_v2 = None  # таблицы settings ещё может не быть на самом первом запуске
+
+        if not done_v2:
+            try:
+                leads_rows = conn.execute(
+                    text("SELECT id, status FROM leads")
+                ).fetchall()
+                for lead_id, old_status in leads_rows:
+                    new_status = STAGE_RENAME_V2_MAP.get(old_status, old_status)
+                    if new_status not in NEW_STAGES.split("|"):
+                        new_status = "Новая заявка"
+                    if new_status != old_status:
+                        conn.execute(
+                            text("UPDATE leads SET status=:st WHERE id=:lid"),
+                            {"st": new_status, "lid": lead_id},
+                        )
+                print(f"[migrate] статусы лидов переведены на новый список: {len(leads_rows)}")
+            except Exception as e:
+                print(f"[migrate] переименование статусов лидов: {e}")
+
+            try:
+                conn.execute(
+                    text("UPDATE pipelines SET stages=:s WHERE pipeline_id=1"),
+                    {"s": NEW_STAGES},
+                )
+                print("[migrate] стадии воронки обновлены на новый список")
+            except Exception as e:
+                print(f"[migrate] обновление стадий воронки: {e}")
+
+            try:
+                conn.execute(
+                    text("INSERT INTO settings (key, value) VALUES ('stage_rename_v2', '1') "
+                         "ON CONFLICT(key) DO UPDATE SET value='1'")
+                )
+            except Exception as e:
+                print(f"[migrate] settings flag stage_rename_v2: {e}")
 
 run_migrations()
 
@@ -1299,7 +1372,10 @@ def _lead_to_dict(lead: LeadDB, db: Session):
 
 @app.post("/leads")
 def create_lead(lead: Lead, db: Session = Depends(get_db)):
-    if db.query(LeadDB).filter(LeadDB.phone == lead.phone).first():
+    phone = _norm_phone(lead.phone) or (lead.phone or "").strip()
+    if not phone:
+        return {"error": "Не указан номер телефона"}
+    if db.query(LeadDB).filter(LeadDB.phone == phone).first():
         return {"error": "Лид с таким номером телефона уже существует"}
     pipeline = db.query(PipelineDB).filter(PipelineDB.pipeline_id == lead.pipeline_id).first()
     if not pipeline:
@@ -1311,7 +1387,7 @@ def create_lead(lead: Lead, db: Session = Depends(get_db)):
     status = lead.status if (lead.status and lead.status in stages) else stages[0]
 
     db_lead = LeadDB(
-        name=lead.name, phone=lead.phone, status=status,
+        name=lead.name, phone=phone, status=status,
         loss_reason_id=lead.loss_reason_id,
         telegram=_clean(lead.telegram), viber=_clean(lead.viber), vk=_clean(lead.vk),
         whatsapp=_clean(lead.whatsapp), email=_clean(lead.email),
@@ -1327,9 +1403,9 @@ def create_lead(lead: Lead, db: Session = Depends(get_db)):
             db.add(LeadTagDB(lead_id=db_lead.id, tag_id=tag_id))
     db.commit()
     db.refresh(db_lead)
-    _log_activity(db, lead.phone, "lead_created", {"name": lead.name, "source": lead.source}, lead.manager_id)
+    _log_activity(db, phone, "lead_created", {"name": lead.name, "source": lead.source}, lead.manager_id)
     db.commit()
-    _notify_new_lead(lead.name, lead.phone, lead.source)
+    _notify_new_lead(lead.name, phone, lead.source)
     return {"message": "Лид успешно добавлен", "data": _lead_to_dict(db_lead, db)}
 
 # ─────────── LEADS LIST — с фильтрами/сортировкой/пагинацией ───────────
@@ -2350,7 +2426,8 @@ async def public_create(request: Request, db: Session = Depends(get_db)):
     except Exception:
         return JSONResponse(status_code=422, content={"error": "Неверный JSON"})
     name        = (body.get("name") or "").strip()
-    phone       = (body.get("phone") or "").strip()
+    phone_raw   = (body.get("phone") or "").strip()
+    phone       = _norm_phone(phone_raw) or phone_raw
     pipeline_id = int(body.get("pipeline_id", 1))
     client_type = body.get("client_type", "физ")
     telegram    = body.get("telegram") or None
@@ -2359,6 +2436,9 @@ async def public_create(request: Request, db: Session = Depends(get_db)):
     source      = source.strip() if isinstance(source, str) else source
     if not name or not phone:
         return JSONResponse(status_code=422, content={"error": "name и phone обязательны"})
+    # Защита от дублей: одна и та же заявка (даже с разным форматом номера,
+    # например "+7 999 123-45-67" и "89991234567") не должна создавать
+    # второй лид и заново спамить уведомлениями менеджерам.
     if db.query(LeadDB).filter(LeadDB.phone == phone).first():
         return {"message": "Лид уже существует", "phone": phone}
     pipeline = db.query(PipelineDB).filter(PipelineDB.pipeline_id == pipeline_id).first()

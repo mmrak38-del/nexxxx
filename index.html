@@ -1080,7 +1080,7 @@ function tgUrl(u){ return 'https://t.me/'+(u||'').replace(/^@/,''); }
 function viberUrl(u){ return 'viber://chat?number='+(u||'').replace(/\D/g,''); }
 function vkUrl(u){ return u && u.startsWith('http') ? u : 'https://vk.com/'+(u||''); }
 function waUrl(u){ return 'https://wa.me/'+(u||'').replace(/\D/g,''); }
-function statusClass(s){ const m = {'Новый клиент':'status-new','В работе':'status-work','Выставить счет':'status-invoice','Просчитать заказ':'status-calc','Созвониться':'status-call','Ответить Email':'status-email','Ответить в мессенджере':'status-messenger','Выслать прайс':'status-price','Отказ':'status-refuse'}; return m[s] || 'status-default'; }
+function statusClass(s){ const m = {'Новая заявка':'status-new','Просчет':'status-calc','Выставил счет':'status-invoice','Заключение договора':'status-messenger','Предоплата':'status-price','Распил':'status-work','На складе':'status-call','Согласование доставки':'status-email','Полная оплата':'status-invoice','Напомнить о себе':'status-refuse'}; return m[s] || 'status-default'; }
 
 // ── DASHBOARD ──
 async function loadDashboard(){
