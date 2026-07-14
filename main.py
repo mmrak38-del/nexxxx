@@ -228,6 +228,52 @@ class MailQueueDB(Base):
 
 Base.metadata.create_all(bind=engine)
 
+DEFAULT_PIPELINES = [
+    dict(pipeline_id=1, name="Отдел продаж", client_type="физ",
+         description="Единая воронка продаж пиломатериалов",
+         stages="Новый лид|Контакт установлен|Недозвон|Квалифицирован|КП отправлено|Согласование", sort=1),
+]
+
+# Соответствие старых стадий (из прежних 8 воронок) новым 6 стадиям единой воронки —
+# используется миграцией слияния воронок ниже, чтобы перенести уже существующие
+# сделки без потери данных о текущем этапе.
+LEGACY_STAGE_MAP = {
+    "Новый лид": "Новый лид",
+    "Заявка": "Новый лид",
+    "Экстренная заявка": "Новый лид",
+    "Первичный контакт": "Контакт установлен",
+    "Уточнение потребности": "Контакт установлен",
+    "Замер и расчет объема": "Контакт установлен",
+    "Расчет объема и породы древесины": "Контакт установлен",
+    "Расчет маршрута и стоимости доставки": "Контакт установлен",
+    "Презентация условий": "Контакт установлен",
+    "Квалификация заявки": "Квалифицирован",
+    "Расчет объема и стоимости": "Квалифицирован",
+    "Расчет стоимости": "Квалифицирован",
+    "Оценка объема и стоимости": "Квалифицирован",
+    "Согласование сроков": "Квалифицирован",
+    "Согласование даты": "Квалифицирован",
+    "Согласование графика": "Квалифицирован",
+    "Пробная поставка": "Квалифицирован",
+    "Коммерческое предложение": "КП отправлено",
+    "Коммерческое предложение отправлено": "КП отправлено",
+    "Согласование условий": "Согласование",
+    "Согласование условий поставки": "Согласование",
+    "Переговоры / согласование условий": "Согласование",
+    "Договор подписан": "Согласование",
+    "Активный договор": "Согласование",
+    "Активные поставки": "Согласование",
+    "В производстве": "Согласование",
+    "Готово к отгрузке": "Согласование",
+    "Отгрузка выполнена": "Согласование",
+    "Погрузка": "Согласование",
+    "Доставлено": "Согласование",
+    "Оплата получена": "Согласование",
+    "Успешно реализовано": "Согласование",
+    "Закрыто и не реализовано": "Недозвон",
+    "Новая заявка": "Новый лид",  # добавлялась отдельной миграцией в воронку 2
+}
+
 def run_migrations():
     with engine.begin() as conn:
         try:
@@ -356,54 +402,83 @@ def run_migrations():
             except Exception:
                 pass
 
-        # Добавляем этап "Новая заявка" в воронку юр. лиц, чтобы заявки
-        # из почты сразу были видны на канбане (а не только в списке лидов)
+        # ── Слияние 8 воронок продаж в единую воронку "Отдел продаж" (6 этапов) ──
+        # Выполняется один раз: помечаем флагом в settings, чтобы не повторять
+        # при каждом рестарте и не переносить руками созданные позже лиды.
         try:
-            row = conn.execute(text("SELECT stages FROM pipelines WHERE pipeline_id=2")).fetchone()
-            if row and row[0] and "Новая заявка" not in row[0].split("|"):
-                conn.execute(text("UPDATE pipelines SET stages=:s WHERE pipeline_id=2"),
-                             {"s": "Новая заявка|" + row[0]})
-                print("[migrate] добавлен этап 'Новая заявка' в воронку 'Юридические лица'")
-        except Exception as e:
-            print(f"[migrate] pipeline stage update: {e}")
+            done = conn.execute(
+                text("SELECT value FROM settings WHERE key='merged_pipelines_v1'")
+            ).fetchone()
+        except Exception:
+            done = None  # таблицы settings ещё может не быть на самом первом запуске
+
+        if not done:
+            try:
+                pipelines_rows = conn.execute(
+                    text("SELECT pipeline_id, stages FROM pipelines")
+                ).fetchall()
+            except Exception:
+                pipelines_rows = []
+
+            # Есть что мигрировать, только если в базе уже существуют старые воронки
+            # (id 2..8) — на свежей базе seed_data() сразу создаст единственную воронку.
+            legacy_ids = [pid for pid, _ in pipelines_rows if pid != 1]
+            if pipelines_rows and legacy_ids:
+                try:
+                    leads_rows = conn.execute(
+                        text("SELECT id, pipeline_id, status FROM leads")
+                    ).fetchall()
+                    for lead_id, old_pid, old_status in leads_rows:
+                        new_status = LEGACY_STAGE_MAP.get(old_status, "Новый лид")
+                        conn.execute(
+                            text("UPDATE leads SET pipeline_id=1, status=:st WHERE id=:lid"),
+                            {"st": new_status, "lid": lead_id},
+                        )
+                    print(f"[migrate] перенесено лидов в единую воронку: {len(leads_rows)}")
+                except Exception as e:
+                    print(f"[migrate] перенос лидов в единую воронку: {e}")
+
+                # email-аккаунты (IMAP-интеграции) и кастомные поля были привязаны
+                # к конкретным старым воронкам — переносим их на воронку id=1,
+                # чтобы интеграции продолжили создавать лидов как раньше.
+                try:
+                    conn.execute(text("UPDATE email_accounts SET pipeline_id=1"))
+                except Exception as e:
+                    print(f"[migrate] перенос email_accounts: {e}")
+                try:
+                    conn.execute(
+                        text("UPDATE custom_fields SET pipeline_id=1 WHERE pipeline_id IS NOT NULL")
+                    )
+                except Exception as e:
+                    print(f"[migrate] перенос custom_fields: {e}")
+
+                # приводим саму воронку id=1 к новому виду и удаляем остальные
+                try:
+                    conn.execute(
+                        text("UPDATE pipelines SET name=:n, client_type='физ', "
+                             "description=:d, stages=:s, sort=1 WHERE pipeline_id=1"),
+                        {
+                            "n": "Отдел продаж",
+                            "d": "Единая воронка продаж пиломатериалов",
+                            "s": "Новый лид|Контакт установлен|Недозвон|Квалифицирован|КП отправлено|Согласование",
+                        },
+                    )
+                    conn.execute(text("DELETE FROM pipelines WHERE pipeline_id != 1"))
+                    print(f"[migrate] удалены старые воронки: {legacy_ids}")
+                except Exception as e:
+                    print(f"[migrate] обновление/удаление воронок: {e}")
+
+            try:
+                conn.execute(
+                    text("INSERT INTO settings (key, value) VALUES ('merged_pipelines_v1', '1') "
+                         "ON CONFLICT(key) DO UPDATE SET value='1'")
+                )
+            except Exception as e:
+                print(f"[migrate] settings flag merged_pipelines_v1: {e}")
 
 run_migrations()
 
 # ─────────── СИД ───────────
-
-DEFAULT_PIPELINES = [
-    dict(pipeline_id=1, name="Розничные продажи (физ. лица)", client_type="физ",
-         description="Продажа пиломатериалов частным клиентам",
-         stages="Новый лид|Первичный контакт|Уточнение потребности|Коммерческое предложение|"
-                "Согласование условий|Договор подписан|Успешно реализовано|Закрыто и не реализовано", sort=1),
-    dict(pipeline_id=2, name="Оптовые продажи (юр. лица)", client_type="юр",
-         description="B2B продажи пиломатериалов организациям и строительным компаниям",
-         stages="Первичный контакт|Квалификация заявки|Расчет объема и стоимости|Коммерческое предложение отправлено|"
-                "Переговоры / согласование условий|Договор подписан|Отгрузка выполнена|Закрыто и не реализовано", sort=2),
-    dict(pipeline_id=3, name="Изготовление на заказ", client_type="физ",
-         description="Распил и обработка пиломатериалов по индивидуальному заказу",
-         stages="Заявка|Расчет объема и породы древесины|Расчет стоимости|Согласование сроков|"
-                "В производстве|Готово к отгрузке|Оплата получена|Закрыто и не реализовано", sort=3),
-    dict(pipeline_id=4, name="Доставка и логистика", client_type="юр",
-         description="Организация доставки пиломатериалов до объекта клиента",
-         stages="Заявка|Расчет маршрута и стоимости доставки|Согласование даты|Погрузка|Доставлено|"
-                "Оплата получена|Закрыто и не реализовано", sort=4),
-    dict(pipeline_id=5, name="Постоянные оптовые клиенты", client_type="юр",
-         description="Регулярные поставки пиломатериалов постоянным партнерам",
-         stages="Заявка|Согласование условий поставки|Договор подписан|Активные поставки|Закрыто и не реализовано", sort=5),
-    dict(pipeline_id=6, name="Пиломатериалы для строительства", client_type="юр",
-         description="Поставки пиломатериалов на строительные объекты",
-         stages="Заявка|Замер и расчет объема|Коммерческое предложение|Согласование условий|"
-                "Отгрузка выполнена|Оплата получена|Закрыто и не реализовано", sort=6),
-    dict(pipeline_id=7, name="Абонементное обслуживание", client_type="юр",
-         description="Продажа регулярных поставок по договору на постоянной основе",
-         stages="Заявка|Презентация условий|Пробная поставка|Согласование графика|Договор подписан|"
-                "Активный договор|Закрыто и не реализовано", sort=7),
-    dict(pipeline_id=8, name="Срочные заявки", client_type="физ",
-         description="Срочные и приоритетные заказы на пиломатериалы",
-         stages="Экстренная заявка|Оценка объема и стоимости|Расчет стоимости|"
-                "Отгрузка выполнена|Оплата получена|Закрыто и не реализовано", sort=8),
-]
 
 DEFAULT_TAGS = [
     ("VIP", "#FBBF24"), ("Повторный", "#10B981"), ("Корпоративный", "#3B82F6"),
@@ -421,7 +496,7 @@ def seed_data():
             for p in DEFAULT_PIPELINES:
                 db.add(PipelineDB(**p))
             db.commit()
-            print("[seed] воронки продаж (8 шт.)")
+            print("[seed] воронка продаж создана")
 
         manager = db.query(ManagerDB).filter(ManagerDB.manager_id == 1).first()
         if not manager:
@@ -484,7 +559,7 @@ def seed_data():
                 name="zakaz@example.com", email="zakaz@example.com", password=None,
                 imap_host="imap.hoster.by", imap_port=993, imap_ssl=True,
                 smtp_host="smtp.hoster.by", smtp_port=465, smtp_ssl=True,
-                pipeline_id=2, client_type="юр", active=False, last_uid=None,
+                pipeline_id=1, client_type="юр", active=False, last_uid=None,
             ))
             db.commit()
             print("[seed] почтовый ящик zakaz@example.com добавлен (нужно указать адрес, пароль и включить)")
